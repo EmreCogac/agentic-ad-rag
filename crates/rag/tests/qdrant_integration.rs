@@ -4,6 +4,10 @@ use agentic_ad_rag::{KnowledgeKind, RagConfig, RagStore};
 use qdrant_client::Qdrant;
 use std::hash::{BuildHasher, Hasher};
 
+/// The ignored tests share one local Qdrant; running them in parallel can trip
+/// its client timeout, so each takes this lock for its whole duration.
+static QDRANT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct FailingEmbedder;
 
 impl EmbeddingProvider for FailingEmbedder {
@@ -46,6 +50,7 @@ fn random_prefix() -> String {
 #[tokio::test]
 #[ignore]
 async fn tenant_search_and_delete_are_isolated() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = QDRANT_LOCK.lock().await;
     let base_config = RagConfig::default();
     let client = Qdrant::from_url(&base_config.qdrant_url).build()?;
     let existing: Vec<String> = client
@@ -170,6 +175,7 @@ async fn exercise(
 #[tokio::test]
 #[ignore]
 async fn embedding_failure_keeps_previous_document() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = QDRANT_LOCK.lock().await;
     with_random_store(|store| async move {
         let tenant = TenantScope::new(TenantId::new("tenant_a")?);
         let embedder = FakeEmbedder::new(8);
@@ -203,6 +209,7 @@ async fn embedding_failure_keeps_previous_document() -> Result<(), Box<dyn std::
 #[tokio::test]
 #[ignore]
 async fn shorter_reingest_removes_stale_chunks() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = QDRANT_LOCK.lock().await;
     with_random_store(|store| async move {
         let tenant_a = TenantScope::new(TenantId::new("tenant_a")?);
         let tenant_b = TenantScope::new(TenantId::new("tenant_b")?);
@@ -240,6 +247,95 @@ async fn shorter_reingest_removes_stale_chunks() -> Result<(), Box<dyn std::erro
                 && short_hits[0].text == "short",
         )?;
         check(store.search(&tenant_b, "x", 10, &embedder).await?.len() == 3)
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore]
+async fn list_documents_is_tenant_scoped_and_metadata_only(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = QDRANT_LOCK.lock().await;
+    with_random_store(|store| async move {
+        let tenant_a = TenantScope::new(TenantId::new("tenant_a")?);
+        let tenant_b = TenantScope::new(TenantId::new("tenant_b")?);
+        let tenant_c = TenantScope::new(TenantId::new("tenant_c")?);
+        let embedder = FakeEmbedder::new(8);
+        let long_text = "x".repeat(1700);
+        store
+            .ingest(
+                &tenant_a,
+                "doc-a",
+                KnowledgeKind::Product,
+                &long_text,
+                &embedder,
+            )
+            .await?;
+        store
+            .ingest(
+                &tenant_a,
+                "doc-z",
+                KnowledgeKind::BrandVoice,
+                "short",
+                &embedder,
+            )
+            .await?;
+        store
+            .ingest(
+                &tenant_b,
+                "doc-a",
+                KnowledgeKind::Campaign,
+                "B text",
+                &embedder,
+            )
+            .await?;
+        store
+            .ingest(
+                &tenant_b,
+                "doc-b",
+                KnowledgeKind::Other,
+                "B only",
+                &embedder,
+            )
+            .await?;
+
+        let a = store.list_documents(&tenant_a).await?;
+        check(!a.truncated)?;
+        let a_view: Vec<(&str, KnowledgeKind, usize)> = a
+            .documents
+            .iter()
+            .map(|d| (d.doc_id.as_str(), d.kind, d.chunks))
+            .collect();
+        check(
+            a_view
+                == [
+                    ("doc-a", KnowledgeKind::Product, 3),
+                    ("doc-z", KnowledgeKind::BrandVoice, 1),
+                ],
+        )?;
+        check(a.documents[0].embedding_model_ids == ["fake:test"])?;
+
+        // Tenant B sees only its own documents, even for the shared doc id.
+        let b = store.list_documents(&tenant_b).await?;
+        let b_view: Vec<(&str, KnowledgeKind, usize)> = b
+            .documents
+            .iter()
+            .map(|d| (d.doc_id.as_str(), d.kind, d.chunks))
+            .collect();
+        check(
+            b_view
+                == [
+                    ("doc-a", KnowledgeKind::Campaign, 1),
+                    ("doc-b", KnowledgeKind::Other, 1),
+                ],
+        )?;
+        check(store.list_documents(&tenant_c).await?.documents.is_empty())?;
+
+        // Deleting A's document changes only A's listing.
+        store.delete_document(&tenant_a, "doc-a").await?;
+        let a = store.list_documents(&tenant_a).await?;
+        check(a.documents.len() == 1 && a.documents[0].doc_id == "doc-z")?;
+        check(store.list_documents(&tenant_b).await? == b)
     })
     .await
 }

@@ -401,7 +401,7 @@ async fn unknown_routes_and_methods_use_the_standard_error_shape() {
     let (h, _) = memory_app(vec![]);
     let reply = send(&h.router, Method::GET, "/nope", None, None).await;
     assert_error_shape(&reply, StatusCode::NOT_FOUND, "not_found");
-    let reply = send(&h.router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    let reply = send(&h.router, Method::PUT, "/v1/documents", Some(KEY_A), None).await;
     assert_error_shape(&reply, StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
 }
 
@@ -466,4 +466,148 @@ async fn cors_defaults_to_no_origins_and_honors_config() {
     assert!(!denied
         .headers()
         .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+}
+
+fn listed_ids(reply: &Reply) -> Vec<String> {
+    reply.body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["doc_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn list_documents_returns_sorted_metadata_only() {
+    let (h, _) = memory_app(vec![]);
+    upload(&h.router, KEY_A, "doc-2", "SECRET-A second").await;
+    send(
+        &h.router,
+        Method::POST,
+        "/v1/documents",
+        Some(KEY_A),
+        Some(json!({"doc_id": "doc-1", "kind": "product", "text": "SECRET-A first"})),
+    )
+    .await;
+    let reply = send(&h.router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(listed_ids(&reply), ["doc-1", "doc-2"]);
+    assert_eq!(reply.body["truncated"], false);
+    let first = reply.body["documents"][0].as_object().unwrap();
+    let mut fields: Vec<&str> = first.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["chunks", "doc_id", "embedding_model_ids", "kind"]);
+    assert_eq!(first["kind"], "product");
+    assert_eq!(reply.body["documents"][1]["kind"], "brand_voice");
+    assert!(!reply.body.to_string().contains("SECRET-A"));
+    assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn list_documents_requires_auth_and_handles_errors() {
+    let (h, store) = memory_app(vec![]);
+    let reply = send(&h.router, Method::GET, "/v1/documents", None, None).await;
+    assert_error_shape(&reply, StatusCode::UNAUTHORIZED, "unauthorized");
+    let reply = send(&h.router, Method::GET, "/v1/documents", Some("wrong"), None).await;
+    assert_error_shape(&reply, StatusCode::UNAUTHORIZED, "unauthorized");
+    let reply = send(&h.router, Method::PUT, "/v1/documents", Some(KEY_A), None).await;
+    assert_error_shape(&reply, StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    *store.fail.lock().unwrap() = true;
+    let reply = send(&h.router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    assert_error_shape(
+        &reply,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage_unavailable",
+    );
+    assert!(!reply.body.to_string().contains("10.0.0.1"));
+}
+
+#[tokio::test]
+async fn tenant_b_cannot_list_tenant_a_documents() {
+    let (h, _) = memory_app(vec![]);
+    upload(&h.router, KEY_A, "a-only", "A text").await;
+    upload(&h.router, KEY_A, "shared-id", "A shared").await;
+
+    // B sees nothing of A's, whatever it puts in the query string.
+    for uri in [
+        "/v1/documents",
+        "/v1/documents?tenant_id=tenant_a",
+        "/v1/documents?tenant=tenant_a&doc_id=a-only",
+    ] {
+        let reply = send(&h.router, Method::GET, uri, Some(KEY_B), None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert!(
+            listed_ids(&reply).is_empty(),
+            "B saw A's documents via {uri}"
+        );
+    }
+
+    // The same doc id under B is a separate document.
+    upload(&h.router, KEY_B, "shared-id", "B shared").await;
+    let a = send(&h.router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    let b = send(&h.router, Method::GET, "/v1/documents", Some(KEY_B), None).await;
+    assert_eq!(listed_ids(&a), ["a-only", "shared-id"]);
+    assert_eq!(listed_ids(&b), ["shared-id"]);
+
+    // B deleting the shared id leaves A's listing untouched, and vice versa.
+    send(
+        &h.router,
+        Method::DELETE,
+        "/v1/documents/a-only",
+        Some(KEY_B),
+        None,
+    )
+    .await;
+    send(
+        &h.router,
+        Method::DELETE,
+        "/v1/documents/shared-id",
+        Some(KEY_B),
+        None,
+    )
+    .await;
+    let a = send(&h.router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    let b = send(&h.router, Method::GET, "/v1/documents", Some(KEY_B), None).await;
+    assert_eq!(listed_ids(&a), ["a-only", "shared-id"]);
+    assert!(listed_ids(&b).is_empty());
+}
+
+#[tokio::test]
+async fn settings_reports_provider_names_without_secrets() {
+    let mut options = Options::default();
+    options.limits.max_document_bytes = 4096;
+    let (h, _) = memory_app_with(vec![], options);
+    let reply = send(&h.router, Method::GET, "/v1/settings", Some(KEY_A), None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["embedding"]["id"], "fake:test");
+    assert_eq!(reply.body["embedding"]["dimensions"], 8);
+    assert_eq!(reply.body["llm"]["id"], "fake:llm");
+    assert_eq!(reply.body["limits"]["max_document_bytes"], 4096);
+    let text = reply.body.to_string().to_lowercase();
+    for forbidden in ["http", "key", "secret", "env", "tenant"] {
+        assert!(
+            !text.contains(forbidden),
+            "settings mention {forbidden}: {text}"
+        );
+    }
+    assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(reply.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    let reply = send(&h.router, Method::GET, "/v1/settings", None, None).await;
+    assert_error_shape(&reply, StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
+async fn unknown_v1_paths_are_json_404_for_every_method() {
+    let (h, _) = memory_app(vec![]);
+    for (method, uri) in [
+        (Method::GET, "/v1"),
+        (Method::GET, "/v1/"),
+        (Method::GET, "/v1/nope"),
+        (Method::POST, "/v1/nope/deeper"),
+        (Method::GET, "/v1/documents/a/b"),
+        (Method::DELETE, "/v1/documents/"),
+    ] {
+        let reply = send(&h.router, method.clone(), uri, Some(KEY_A), None).await;
+        assert_error_shape(&reply, StatusCode::NOT_FOUND, "not_found");
+    }
 }

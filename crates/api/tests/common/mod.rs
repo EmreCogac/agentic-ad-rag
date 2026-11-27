@@ -11,7 +11,7 @@ use agentic_ad_api::{
 use agentic_ad_core::{Error, Result, TenantScope};
 use agentic_ad_embeddings::{EmbeddingProvider, FakeEmbedder};
 use agentic_ad_llm::{FakeLlm, LlmResponse};
-use agentic_ad_rag::{Hit, KnowledgeKind};
+use agentic_ad_rag::{DocumentList, DocumentSummary, Hit, KnowledgeKind};
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -33,7 +33,7 @@ pub const KEY_B: &str = "test-key-b";
 /// In-memory stand-in for the RAG store, keyed by `(tenant, doc_id)`.
 #[derive(Default)]
 pub struct MemoryStore {
-    docs: Mutex<BTreeMap<(String, String), String>>,
+    docs: Mutex<BTreeMap<(String, String), (KnowledgeKind, String)>>,
     pub fail: Mutex<bool>,
 }
 
@@ -43,7 +43,7 @@ impl MemoryStore {
             .lock()
             .unwrap()
             .get(&(tenant.to_owned(), doc_id.to_owned()))
-            .cloned()
+            .map(|(_, text)| text.clone())
     }
 
     pub fn count(&self, tenant: &str) -> usize {
@@ -70,7 +70,7 @@ impl KnowledgeStore for MemoryStore {
         &self,
         scope: &TenantScope,
         doc_id: &str,
-        _kind: KnowledgeKind,
+        kind: KnowledgeKind,
         text: &str,
         embedder: &dyn EmbeddingProvider,
     ) -> Result<usize> {
@@ -80,7 +80,7 @@ impl KnowledgeStore for MemoryStore {
         self.check_fail()?;
         self.docs.lock().unwrap().insert(
             (scope.tenant().as_str().to_owned(), doc_id.to_owned()),
-            text.to_owned(),
+            (kind, text.to_owned()),
         );
         Ok(1)
     }
@@ -92,6 +92,27 @@ impl KnowledgeStore for MemoryStore {
             .unwrap()
             .remove(&(scope.tenant().as_str().to_owned(), doc_id.to_owned()));
         Ok(())
+    }
+
+    async fn list_documents(&self, scope: &TenantScope) -> Result<DocumentList> {
+        self.check_fail()?;
+        let documents = self
+            .docs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((tenant, _), _)| tenant == scope.tenant().as_str())
+            .map(|((_, doc_id), (kind, _))| DocumentSummary {
+                doc_id: doc_id.clone(),
+                kind: *kind,
+                chunks: 1,
+                embedding_model_ids: vec!["fake:test".into()],
+            })
+            .collect();
+        Ok(DocumentList {
+            documents,
+            truncated: false,
+        })
     }
 }
 
@@ -111,7 +132,7 @@ impl KnowledgeRetriever for MemoryStore {
             .unwrap()
             .iter()
             .filter(|((tenant, _), _)| tenant == scope.tenant().as_str())
-            .map(|((_, doc_id), text)| Hit {
+            .map(|((_, doc_id), (_, text))| Hit {
                 doc_id: doc_id.clone(),
                 chunk_index: 0,
                 text: text.clone(),
@@ -164,6 +185,7 @@ pub struct Options {
     pub rate_limits: RateLimits,
     pub cors: Vec<String>,
     pub embedder: Arc<dyn EmbeddingProvider>,
+    pub ui_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -183,6 +205,7 @@ impl Default for Options {
             rate_limits,
             cors: Vec::new(),
             embedder: Arc::new(FakeEmbedder::new(8)),
+            ui_dir: None,
         }
     }
 }
@@ -213,6 +236,7 @@ where
         limits: options.limits,
         rate_limits: options.rate_limits,
         cors_allowed_origins: options.cors,
+        ui_dir: options.ui_dir,
     })
     .unwrap();
     Harness {

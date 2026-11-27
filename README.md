@@ -12,6 +12,7 @@ Status: early scaffold. See `AGENTS.md` for architecture and rules.
 docker compose up -d      # Qdrant
 cargo test --workspace
 cargo run -p agentic-ad-api -- --config config.toml   # see config.example.toml, docs/api.md
+cd web && npm ci && npm run dev                        # web UI, see docs/ui.md
 ```
 
 ## Layout
@@ -22,7 +23,7 @@ cargo run -p agentic-ad-api -- --config config.toml   # see config.example.toml,
 - `crates/rag` chunking, ingestion, tenant-scoped Qdrant retrieval
 - `crates/agents` agent trait and pipeline orchestrator
 - `crates/api` Axum server
-- `web/` React UI
+- `web/` React + TypeScript (Vite) UI, see `docs/ui.md`
 
 ## License
 

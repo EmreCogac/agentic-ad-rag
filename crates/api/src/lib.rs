@@ -35,6 +35,18 @@ pub async fn state_from_config(config: &Config) -> Result<Arc<AppState>, ConfigE
     let store = Arc::new(
         RagStore::new(rag_config).map_err(|error| ConfigError::Provider(error.to_string()))?,
     );
+    let ui_dir = match &config.ui.static_dir {
+        Some(dir) => {
+            let dir = std::path::PathBuf::from(dir);
+            if !dir.join("index.html").is_file() {
+                return Err(ConfigError::Invalid(
+                    "ui.static_dir must be a directory containing index.html".into(),
+                ));
+            }
+            Some(dir)
+        }
+        None => None,
+    };
     let authenticator = auth::StaticKeyAuthenticator::new(
         config
             .api_keys
@@ -51,5 +63,6 @@ pub async fn state_from_config(config: &Config) -> Result<Arc<AppState>, ConfigE
         limits: config.limits,
         rate_limits: config.rate_limits,
         cors_allowed_origins: config.cors.allowed_origins.clone(),
+        ui_dir,
     })
 }

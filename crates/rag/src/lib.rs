@@ -10,11 +10,18 @@ use agentic_ad_embeddings::EmbeddingProvider;
 use qdrant_client::qdrant::{
     value, vectors_config, Condition, CountPointsBuilder, CreateCollectionBuilder,
     CreateFieldIndexCollectionBuilder, DeletePointsBuilder, Distance, FieldType, Filter,
-    PayloadSchemaType, PointStruct, QueryPointsBuilder, Range, ScoredPoint, UpsertPointsBuilder,
-    VectorParamsBuilder,
+    PayloadIncludeSelector, PayloadSchemaType, PointId, PointStruct, QueryPointsBuilder, Range,
+    ScoredPoint, ScrollPointsBuilder, UpsertPointsBuilder, VectorParamsBuilder,
 };
 use qdrant_client::{Payload, Qdrant};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
+
+/// Most documents returned by [`RagStore::list_documents`].
+pub const MAX_LISTED_DOCUMENTS: usize = 500;
+/// Approximate cap on chunks scanned by one listing (checked per page).
+pub const MAX_LISTED_CHUNKS: usize = 50_000;
+const LIST_PAGE_SIZE: u32 = 512;
 
 /// Limits and collection namespace for the RAG store.
 #[derive(Debug, Clone)]
@@ -87,7 +94,8 @@ pub enum KnowledgeKind {
 }
 
 impl KnowledgeKind {
-    fn as_str(self) -> &'static str {
+    /// Stable lowercase name, as stored in the payload and used by the API.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Product => "product",
             Self::BrandVoice => "brand_voice",
@@ -124,6 +132,74 @@ pub struct Hit {
     pub kind: KnowledgeKind,
     /// Qdrant cosine similarity score.
     pub score: f32,
+}
+
+/// Metadata about one stored document. Never includes document text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSummary {
+    /// Document identifier.
+    pub doc_id: String,
+    /// Knowledge type the document was stored as.
+    pub kind: KnowledgeKind,
+    /// Number of stored chunks.
+    pub chunks: usize,
+    /// Embedding models that hold chunks of this document, sorted.
+    pub embedding_model_ids: Vec<String>,
+}
+
+/// One tenant's documents, sorted by id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocumentList {
+    /// Documents, at most [`MAX_LISTED_DOCUMENTS`].
+    pub documents: Vec<DocumentSummary>,
+    /// True if documents or chunks were left out because of the caps.
+    pub truncated: bool,
+}
+
+/// Groups chunk payloads into per-document summaries under a document cap.
+struct DocumentAggregator {
+    documents: BTreeMap<String, (KnowledgeKind, usize, BTreeSet<String>)>,
+    max_documents: usize,
+    truncated: bool,
+}
+
+impl DocumentAggregator {
+    fn new(max_documents: usize) -> Self {
+        Self {
+            documents: BTreeMap::new(),
+            max_documents,
+            truncated: false,
+        }
+    }
+
+    fn add(&mut self, doc_id: String, kind: KnowledgeKind, model_id: String) {
+        if !self.documents.contains_key(&doc_id) && self.documents.len() >= self.max_documents {
+            self.truncated = true;
+            return;
+        }
+        let entry = self
+            .documents
+            .entry(doc_id)
+            .or_insert_with(|| (kind, 0, BTreeSet::new()));
+        entry.1 += 1;
+        entry.2.insert(model_id);
+    }
+
+    fn finish(self) -> DocumentList {
+        DocumentList {
+            documents: self
+                .documents
+                .into_iter()
+                .map(|(doc_id, (kind, chunks, models))| DocumentSummary {
+                    doc_id,
+                    kind,
+                    chunks,
+                    embedding_model_ids: models.into_iter().collect(),
+                })
+                .collect(),
+            truncated: self.truncated,
+        }
+    }
 }
 
 /// Owns Qdrant access and applies tenant filters to every point operation.
@@ -301,6 +377,66 @@ impl RagStore {
             "rag document deleted"
         );
         Ok(())
+    }
+
+    /// List this tenant's documents across the embedding collections in this
+    /// store's namespace. Returns metadata only: the scroll requests just the
+    /// `doc_id`, `kind` and `embedding_model_id` payload fields (never `text`)
+    /// and every request carries the tenant filter.
+    pub async fn list_documents(&self, scope: &TenantScope) -> Result<DocumentList> {
+        let started = Instant::now();
+        let collections = self
+            .client
+            .list_collections()
+            .await
+            .map_err(storage_error)?;
+        let mut aggregator = DocumentAggregator::new(MAX_LISTED_DOCUMENTS);
+        let mut scanned = 0usize;
+        'collections: for collection in collections.collections {
+            if !self.is_managed_collection(&collection.name) {
+                continue;
+            }
+            let mut offset: Option<PointId> = None;
+            loop {
+                if scanned >= MAX_LISTED_CHUNKS {
+                    aggregator.truncated = true;
+                    break 'collections;
+                }
+                let mut request = ScrollPointsBuilder::new(&collection.name)
+                    .filter(tenant_filter(scope))
+                    .limit(LIST_PAGE_SIZE)
+                    .with_payload(PayloadIncludeSelector {
+                        fields: vec!["doc_id".into(), "kind".into(), "embedding_model_id".into()],
+                    })
+                    .with_vectors(false);
+                if let Some(next) = offset.take() {
+                    request = request.offset(next);
+                }
+                let page = self.client.scroll(request).await.map_err(storage_error)?;
+                for point in &page.result {
+                    scanned += 1;
+                    aggregator.add(
+                        string_field(&point.payload, "doc_id")?,
+                        KnowledgeKind::parse(&string_field(&point.payload, "kind")?)?,
+                        string_field(&point.payload, "embedding_model_id")?,
+                    );
+                }
+                match page.next_page_offset {
+                    Some(next) => offset = Some(next),
+                    None => break,
+                }
+            }
+        }
+        let list = aggregator.finish();
+        tracing::info!(
+            tenant_id = scope.tenant().as_str(),
+            document_count = list.documents.len(),
+            chunks_scanned = scanned,
+            truncated = list.truncated,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "rag documents listed"
+        );
+        Ok(list)
     }
 
     async fn delete_stale_chunks(
@@ -535,4 +671,36 @@ fn string_field(
 
 fn storage_error(error: impl std::fmt::Display) -> Error {
     Error::Storage(error.to_string())
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn aggregates_chunks_per_document_sorted() {
+        let mut aggregator = DocumentAggregator::new(10);
+        for (doc, model) in [("b", "m1"), ("a", "m1"), ("b", "m1"), ("b", "m2")] {
+            aggregator.add(doc.into(), KnowledgeKind::Product, model.into());
+        }
+        let list = aggregator.finish();
+        assert!(!list.truncated);
+        let ids: Vec<&str> = list.documents.iter().map(|d| d.doc_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(list.documents[1].chunks, 3);
+        assert_eq!(list.documents[1].embedding_model_ids, ["m1", "m2"]);
+    }
+
+    #[test]
+    fn caps_documents_and_flags_truncation() {
+        let mut aggregator = DocumentAggregator::new(2);
+        for doc in ["a", "b", "c", "a"] {
+            aggregator.add(doc.into(), KnowledgeKind::Other, "m".into());
+        }
+        let list = aggregator.finish();
+        assert!(list.truncated);
+        assert_eq!(list.documents.len(), 2);
+        // Chunks of documents already admitted are still counted.
+        assert_eq!(list.documents[0].chunks, 2);
+    }
 }

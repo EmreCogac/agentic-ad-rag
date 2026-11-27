@@ -21,6 +21,9 @@ allowed_origins = []               # exact origins, e.g. ["https://app.example.c
 # url = "http://localhost:6334"    # defaults to $QDRANT_URL, then http://localhost:6334
 # collection_prefix = "agentic_ad_" # letters/digits/underscores, ending in "_"
 
+[ui]
+# static_dir = "web/dist"           # serve the built web UI from this binary (same origin); off by default
+
 [embedding]
 kind = "openai_compatible"
 base_url = "https://api.openai.com/v1"

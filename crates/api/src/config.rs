@@ -48,6 +48,9 @@ pub struct Config {
     /// Qdrant connection settings.
     #[serde(default)]
     pub qdrant: QdrantConfig,
+    /// Optional web UI served by this binary.
+    #[serde(default)]
+    pub ui: UiConfig,
     /// Embedding provider.
     pub embedding: EmbeddingConfig,
     /// LLM provider.
@@ -152,6 +155,16 @@ pub struct QdrantConfig {
     /// underscores, ending in `_`). Defaults to `agentic_ad_`. Use a random one
     /// for smoke tests so they never touch real knowledge.
     pub collection_prefix: Option<String>,
+}
+
+/// Web UI settings.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    /// Directory containing the built UI (`index.html` and assets), for
+    /// example `web/dist`. Unset (the default) serves only the API. The UI is
+    /// served from the same origin, so no CORS is needed.
+    pub static_dir: Option<String>,
 }
 
 /// Which embedding provider to use.

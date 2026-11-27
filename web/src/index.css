@@ -1,0 +1,69 @@
+@import 'tailwindcss';
+
+/*
+ * Design tokens follow the maintainer's earlier panel (purple primary, glass
+ * header, rounded cards) but are written fresh and need no webfont.
+ */
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --color-bg-page: var(--bg-page);
+  --color-bg-card: var(--bg-card);
+  --color-bg-card-hover: var(--bg-card-hover);
+  --color-divider: var(--divider);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-text: var(--primary-text);
+  --color-secondary-text: var(--secondary-text);
+  --color-glass-bg: var(--glass-bg);
+  --color-glass-border: var(--glass-border);
+}
+
+:root {
+  color-scheme: light;
+  --bg-page: #f9fafb;
+  --bg-card: #ffffff;
+  --bg-card-hover: #f3f4f6;
+  --divider: #e5e7eb;
+  --primary: #7c3aed;
+  --primary-hover: #6d28d9;
+  --primary-text: #111827;
+  --secondary-text: #4b5563;
+  --glass-bg: rgba(255, 255, 255, 0.75);
+  --glass-border: rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-page: #0b0b10;
+  --bg-card: #14141b;
+  --bg-card-hover: #1d1d27;
+  --divider: #2a2a36;
+  --primary: #8b5cf6;
+  --primary-hover: #a78bfa;
+  --primary-text: #f3f4f6;
+  --secondary-text: #9ca3af;
+  --glass-bg: rgba(20, 20, 27, 0.78);
+  --glass-border: rgba(255, 255, 255, 0.1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background-color: var(--bg-page);
+  color: var(--primary-text);
+  font-family: var(--font-sans);
+}
+
+.glass-panel {
+  background: var(--glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--glass-border);
+}

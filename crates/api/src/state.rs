@@ -9,10 +9,10 @@ use agentic_ad_agents::KnowledgeRetriever;
 use agentic_ad_core::{Result, TenantScope};
 use agentic_ad_embeddings::EmbeddingProvider;
 use agentic_ad_llm::LlmProvider;
-use agentic_ad_rag::{KnowledgeKind, RagStore};
+use agentic_ad_rag::{DocumentList, KnowledgeKind, RagStore};
 use async_trait::async_trait;
 use axum::http::HeaderValue;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Semaphore;
 
 /// Tenant-scoped writes. Reads go through [`KnowledgeRetriever`].
@@ -33,6 +33,9 @@ pub trait KnowledgeStore: Send + Sync {
 
     /// Delete a document of this tenant only.
     async fn delete_document(&self, scope: &TenantScope, doc_id: &str) -> Result<()>;
+
+    /// List this tenant's documents (metadata only, never text).
+    async fn list_documents(&self, scope: &TenantScope) -> Result<DocumentList>;
 }
 
 #[async_trait]
@@ -51,6 +54,10 @@ impl KnowledgeStore for RagStore {
     async fn delete_document(&self, scope: &TenantScope, doc_id: &str) -> Result<()> {
         RagStore::delete_document(self, scope, doc_id).await
     }
+
+    async fn list_documents(&self, scope: &TenantScope) -> Result<DocumentList> {
+        RagStore::list_documents(self, scope).await
+    }
 }
 
 /// Everything a handler needs. Built once at startup.
@@ -62,6 +69,7 @@ pub struct AppState {
     pub(crate) llm: Arc<dyn LlmProvider>,
     pub(crate) limits: Limits,
     pub(crate) cors_origins: Vec<HeaderValue>,
+    pub(crate) ui_dir: Option<PathBuf>,
     pub(crate) general_limiter: RateLimiter,
     pub(crate) brand_profile_limiter: RateLimiter,
     pub(crate) auth_failure_limiter: RateLimiter,
@@ -86,6 +94,8 @@ pub struct AppParts {
     pub rate_limits: RateLimits,
     /// Allowed CORS origins (exact). Empty means none.
     pub cors_allowed_origins: Vec<String>,
+    /// Directory with the built web UI to serve, or `None` to serve only the API.
+    pub ui_dir: Option<PathBuf>,
 }
 
 impl AppState {
@@ -108,6 +118,7 @@ impl AppState {
             in_flight: Semaphore::new(parts.limits.max_concurrent_requests),
             limits: parts.limits,
             cors_origins,
+            ui_dir: parts.ui_dir,
             general_limiter: RateLimiter::new(parts.rate_limits.general),
             brand_profile_limiter: RateLimiter::new(parts.rate_limits.brand_profile),
             auth_failure_limiter: RateLimiter::new(parts.rate_limits.auth_failures),

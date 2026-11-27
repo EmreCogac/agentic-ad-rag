@@ -12,17 +12,19 @@ use agentic_ad_rag::KnowledgeKind;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, MatchedPath, Path, Request, State},
-    http::{header, Method, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{path::Path as FsPath, sync::Arc, time::Duration};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
+    services::ServeDir,
+    set_header::SetResponseHeaderLayer,
     trace::{DefaultOnResponse, TraceLayer},
 };
 use tracing::Level;
@@ -31,18 +33,47 @@ use uuid::Uuid;
 const MAX_DOC_ID_BYTES: usize = 128;
 const MAX_FOCUS_CHARS: usize = 500;
 
+/// Content Security Policy for the bundled UI: only same-origin scripts,
+/// styles and API calls; no inline code, plugins, framing or `<base>`.
+const UI_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'self'; script-src 'self'; style-src 'self'; \
+img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+frame-ancestors 'none'; form-action 'self'";
+
 /// Build the HTTP application.
 ///
 /// Layer order, outermost first: request tracing, CORS (only if origins are
 /// configured), concurrency and timeout guard, then body limit and routing.
+///
+/// Every `/v1/*` path is an explicit route or hits the `/v1/{*rest}` JSON 404,
+/// so the optional static UI (the router fallback) can never answer an API
+/// path, and API handlers authenticate exactly as without a UI. The UI has no
+/// client-side routes, so there is no "serve index.html for unknown paths".
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let mut router = Router::new()
+    let api = Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/documents", post(create_document))
+        .route("/v1/documents", get(list_documents).post(create_document))
         .route("/v1/documents/{doc_id}", delete(delete_document))
         .route("/v1/brand-profile", post(brand_profile))
-        .fallback(not_found)
+        .route("/v1/settings", get(settings))
+        .route("/v1", any(not_found))
+        .route("/v1/", any(not_found))
+        .route("/v1/{*rest}", any(not_found))
         .method_not_allowed_fallback(method_not_allowed)
+        // Tenant data must not be cached by browsers or proxies.
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
+    let api = match &state.ui_dir {
+        Some(dir) => api.fallback_service(ui_service(dir)),
+        None => api.fallback(not_found),
+    };
+    let mut router = api
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
         .layer(DefaultBodyLimit::max(state.limits.max_body_bytes))
         .layer(middleware::from_fn_with_state(state.clone(), guard));
     if !state.cors_origins.is_empty() {
@@ -73,6 +104,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .with_state(state)
+}
+
+/// Static files for the built UI, with browser security headers.
+fn ui_service(dir: &FsPath) -> Router {
+    Router::new()
+        .fallback_service(ServeDir::new(dir))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(UI_CONTENT_SECURITY_POLICY),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
 }
 
 /// Reject when too many requests are in flight and bound request time.
@@ -173,6 +222,44 @@ async fn create_document(
         StatusCode::CREATED,
         Json(json!({"doc_id": doc_id, "chunks": chunks})),
     ))
+}
+
+/// Metadata only: never document text.
+async fn list_documents(
+    caller: Caller,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let list = state.store.list_documents(&caller.scope).await?;
+    let documents: Vec<Value> = list
+        .documents
+        .iter()
+        .map(|document| {
+            json!({
+                "doc_id": document.doc_id,
+                "kind": document.kind.as_str(),
+                "chunks": document.chunks,
+                "embedding_model_ids": document.embedding_model_ids,
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({"documents": documents, "truncated": list.truncated}),
+    ))
+}
+
+/// Non-secret provider names and limits. No URLs, keys or env var names.
+async fn settings(_caller: Caller, State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "embedding": {
+            "id": state.embedder.id(),
+            "dimensions": state.embedder.dimensions(),
+        },
+        "llm": {"id": state.llm.id()},
+        "limits": {
+            "max_document_bytes": state.limits.max_document_bytes,
+            "max_body_bytes": state.limits.max_body_bytes,
+        },
+    }))
 }
 
 async fn delete_document(

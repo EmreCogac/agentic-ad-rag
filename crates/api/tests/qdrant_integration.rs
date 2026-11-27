@@ -10,12 +10,21 @@ use agentic_ad_agents::KnowledgeRetriever;
 use agentic_ad_api::KnowledgeStore;
 use agentic_ad_core::{Result, TenantId, TenantScope};
 use agentic_ad_embeddings::{EmbeddingProvider, FakeEmbedder};
-use agentic_ad_rag::{test_support::TestRagStore, Hit, KnowledgeKind, RagConfig};
+use agentic_ad_rag::{test_support::TestRagStore, DocumentList, Hit, KnowledgeKind, RagConfig};
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::json;
 use std::sync::Arc;
+
+fn listed_ids(reply: &Reply) -> Vec<String> {
+    reply.body["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["doc_id"].as_str().unwrap().to_owned())
+        .collect()
+}
 
 /// Lets the router own a store that the test must later clean up.
 struct QdrantStore(Arc<TestRagStore>);
@@ -38,6 +47,10 @@ impl KnowledgeStore for QdrantStore {
 
     async fn delete_document(&self, scope: &TenantScope, doc_id: &str) -> Result<()> {
         self.0.store().delete_document(scope, doc_id).await
+    }
+
+    async fn list_documents(&self, scope: &TenantScope) -> Result<DocumentList> {
+        self.0.store().list_documents(scope).await
     }
 }
 
@@ -101,6 +114,28 @@ async fn exercise(
     .await;
     assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
 
+    // Each tenant lists only its own documents, as metadata without text.
+    let list_a = send(router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    assert_eq!(list_a.status, StatusCode::OK, "{:?}", list_a.body);
+    assert_eq!(listed_ids(&list_a), ["a-doc"]);
+    assert_eq!(list_a.body["documents"][0]["kind"], "brand_voice");
+    assert!(list_a.body["documents"][0]["chunks"].as_u64().unwrap() >= 1);
+    let list_b = send(router, Method::GET, "/v1/documents", Some(KEY_B), None).await;
+    assert_eq!(listed_ids(&list_b), ["b-doc"]);
+    for body in [list_a.body.to_string(), list_b.body.to_string()] {
+        assert!(!body.contains("SECRET-"), "listing exposed document text");
+    }
+    // Query-string tenant hints are ignored.
+    let spoof = send(
+        router,
+        Method::GET,
+        "/v1/documents?tenant_id=tenant_a",
+        Some(KEY_B),
+        None,
+    )
+    .await;
+    assert_eq!(listed_ids(&spoof), ["b-doc"]);
+
     // B's profile sees only B's knowledge; the model never receives A's text
     // and A's document id is dropped from sources.
     let reply = brand_profile(router, KEY_B).await;
@@ -132,6 +167,12 @@ async fn exercise(
     let reply = brand_profile(router, KEY_A).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     assert_eq!(reply.body["sources"], json!(["a-doc"]));
+    let list_a = send(router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    assert_eq!(
+        listed_ids(&list_a),
+        ["a-doc"],
+        "B's delete changed A's listing"
+    );
 
     // A deletes its own document; B's is untouched.
     let reply = send(
@@ -159,5 +200,9 @@ async fn exercise(
     );
     let reply = brand_profile(router, KEY_A).await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
+    let list_a = send(router, Method::GET, "/v1/documents", Some(KEY_A), None).await;
+    assert!(listed_ids(&list_a).is_empty());
+    let list_b = send(router, Method::GET, "/v1/documents", Some(KEY_B), None).await;
+    assert_eq!(listed_ids(&list_b), ["b-doc"]);
     Ok(())
 }
