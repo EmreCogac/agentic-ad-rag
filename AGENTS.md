@@ -23,6 +23,7 @@ there is no hosted/paid tier, so keep the code easy to self-host.
 ```
 crates/
   core/        domain types, errors, TenantScope, config (no I/O)
+  net/         the only outbound HTTP client builder (SSRF guard)
   embeddings/  EmbeddingProvider trait + local (fastembed) and API providers
   rag/         chunking, ingestion, Qdrant access, retrieval
   agents/      Agent trait, concrete agents, pipeline orchestrator
@@ -31,7 +32,8 @@ web/           React UI
 docs/          architecture and contributor docs
 ```
 
-Dependency direction: `api -> agents -> rag -> embeddings -> core`.
+Dependency direction: `api -> agents -> rag -> embeddings -> net -> core`
+(`llm` also depends on `net` and `core`).
 `core` depends on nothing internal. Do not create cycles or reach upward.
 
 ## Commands

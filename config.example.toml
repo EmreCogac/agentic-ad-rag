@@ -1,0 +1,45 @@
+# Copy to config.toml (git-ignored) and edit. Run: cargo run -p agentic-ad-api -- --config config.toml
+# This file never holds provider secrets: it names the environment variables that do.
+
+bind = "127.0.0.1:8080"
+
+[limits]
+max_body_bytes = 2097152          # JSON request body
+max_document_bytes = 1048576      # document text, UTF-8 bytes
+request_timeout_secs = 60
+max_concurrent_requests = 64      # more are rejected with 503
+
+[rate_limits]                      # token buckets: sustained per minute + burst
+general = { per_minute = 60, burst = 10 }        # per API key
+brand_profile = { per_minute = 10, burst = 3 }   # per API key, spends LLM money
+auth_failures = { per_minute = 120, burst = 30 } # one global bucket for failed logins
+
+[cors]
+allowed_origins = []               # exact origins, e.g. ["https://app.example.com"]; none by default
+
+[qdrant]
+# url = "http://localhost:6334"    # defaults to $QDRANT_URL, then http://localhost:6334
+# collection_prefix = "agentic_ad_" # letters/digits/underscores, ending in "_"
+
+[embedding]
+kind = "openai_compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "EMBEDDING_API_KEY"  # name of the environment variable, not the key
+model = "text-embedding-3-small"   # multilingual (Turkish + English) model required
+dimensions = 1536
+# allow_private_network = true     # only for a local embedding server
+# proxy_url_env = "PROVIDER_PROXY" # env var holding an http(s) proxy URL; off by default
+
+[llm]
+kind = "openai_compatible"         # or "ollama"
+base_url = "https://api.openai.com/v1"
+api_key_env = "LLM_API_KEY"
+model = "gpt-4o-mini"
+# proxy_url_env = "PROVIDER_PROXY" # optional; the target URL is still SSRF-checked
+# For local Ollama: kind = "ollama", base_url = "http://localhost:11434", allow_private_network = true
+
+# One entry per caller. Create a key and hash with: cargo run -p agentic-ad-api -- gen-key
+[[api_keys]]
+id = "acme-prod"                   # label for rate limiting and logs
+tenant_id = "acme"                 # every request with this key acts for this tenant
+sha256 = "replace-with-64-hex-chars"

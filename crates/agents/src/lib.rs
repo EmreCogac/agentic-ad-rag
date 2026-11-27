@@ -192,9 +192,7 @@ impl<'a> BrandProfileAgent<'a> {
             .search(scope, query, self.config.top_k, self.embedder)
             .await?;
         if hits.is_empty() {
-            return Err(Error::Llm(
-                "no tenant knowledge found for brand profile".into(),
-            ));
+            return Err(Error::NoKnowledge);
         }
         let (context, allowed_sources) =
             render_context(&hits, boundary, self.config.max_retrieved_chars);
@@ -453,6 +451,22 @@ mod tests {
             .await
             .is_err());
         assert_eq!(llm.requests().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_knowledge_is_a_dedicated_error_and_skips_the_model() {
+        let retriever = FakeRetriever { hits: vec![] };
+        let llm = FakeLlm::new(vec![]);
+        let embedder = FakeEmbedder::new(8);
+        let agent =
+            BrandProfileAgent::new(&retriever, &embedder, &llm, BrandProfileConfig::default())
+                .unwrap();
+        let error = agent
+            .run(&scope(), BrandProfileInput::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NoKnowledge));
+        assert!(llm.requests().unwrap().is_empty());
     }
 
     #[test]

@@ -13,6 +13,9 @@ pub enum Error {
     Llm(String),
     #[error("storage error: {0}")]
     Storage(String),
+    /// The tenant has no stored knowledge to work from yet.
+    #[error("no knowledge found for this tenant")]
+    NoKnowledge,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

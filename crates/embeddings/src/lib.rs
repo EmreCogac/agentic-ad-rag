@@ -1,6 +1,11 @@
 //! Embedding providers. Users pick an API or a local model in the UI; both
 //! implement [`EmbeddingProvider`].
 
+mod openai;
+
+pub use agentic_ad_net::NetworkAccess;
+pub use openai::{OpenAiCompatibleEmbedder, OpenAiCompatibleEmbedderConfig};
+
 use agentic_ad_core::Result;
 use async_trait::async_trait;
 

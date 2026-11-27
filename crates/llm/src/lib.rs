@@ -1,20 +1,13 @@
 //! LLM provider interface and HTTP implementations.
 
 use agentic_ad_core::{Error, Result};
+pub use agentic_ad_net::NetworkAccess;
+use agentic_ad_net::{Endpoint, NetError};
 use async_trait::async_trait;
-use reqwest::{redirect::Policy, Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::VecDeque,
-    fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Mutex,
-    time::Duration,
-};
-
-const MAX_RESPONSE_BYTES: usize = 2_097_152;
+use std::{collections::VecDeque, fmt, sync::Mutex, time::Duration};
 
 /// One non-streaming chat completion request.
 #[derive(Debug, Clone)]
@@ -59,15 +52,6 @@ pub trait LlmProvider: Send + Sync {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse>;
 }
 
-/// Network policy selected by server or administrator configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkAccess {
-    /// Reject private, loopback, link-local, and other non-public addresses.
-    PublicOnly,
-    /// Explicitly permit local or private endpoints, such as Ollama.
-    AllowPrivate,
-}
-
 /// Server-owned settings for a local Ollama model.
 #[derive(Debug, Clone)]
 pub struct OllamaConfig {
@@ -79,6 +63,9 @@ pub struct OllamaConfig {
     pub timeout: Duration,
     /// Set to `AllowPrivate` explicitly for local Ollama.
     pub network_access: NetworkAccess,
+    /// Optional `http`/`https` proxy URL (a secret: it may hold credentials).
+    /// `None` means a direct connection. The target is still SSRF-checked.
+    pub proxy_url: Option<SecretString>,
 }
 
 /// Server-owned settings for an OpenAI-compatible chat endpoint.
@@ -93,6 +80,9 @@ pub struct OpenAiCompatibleConfig {
     pub timeout: Duration,
     /// Permit private endpoints only when explicitly configured.
     pub network_access: NetworkAccess,
+    /// Optional `http`/`https` proxy URL (a secret: it may hold credentials).
+    /// `None` means a direct connection. The target is still SSRF-checked.
+    pub proxy_url: Option<SecretString>,
 }
 
 impl fmt::Debug for OpenAiCompatibleConfig {
@@ -104,144 +94,30 @@ impl fmt::Debug for OpenAiCompatibleConfig {
             .field("model", &self.model)
             .field("timeout", &self.timeout)
             .field("network_access", &self.network_access)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
 
-struct Endpoint {
-    client: Client,
-    url: Url,
+async fn endpoint(
+    base_url: &str,
+    path: &str,
+    access: NetworkAccess,
+    timeout: Duration,
+    proxy_url: Option<&SecretString>,
+) -> Result<Endpoint> {
+    match proxy_url {
+        Some(proxy_url) => {
+            Endpoint::new_via_proxy(base_url, path, access, timeout, proxy_url).await
+        }
+        None => Endpoint::new(base_url, path, access, timeout).await,
+    }
+    .map_err(llm_net_error)
 }
 
-impl Endpoint {
-    async fn new(
-        base_url: &str,
-        path: &str,
-        access: NetworkAccess,
-        timeout: Duration,
-    ) -> Result<Self> {
-        if timeout.is_zero() {
-            return Err(Error::Llm("provider timeout must be positive".into()));
-        }
-        let normalized = format!("{}/", base_url.trim_end_matches('/'));
-        let base =
-            Url::parse(&normalized).map_err(|_| Error::Llm("invalid provider URL".into()))?;
-        if !matches!(base.scheme(), "http" | "https")
-            || base.username() != ""
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-        {
-            return Err(Error::Llm(
-                "provider URL must be HTTP(S) without credentials or query".into(),
-            ));
-        }
-        let host = base
-            .host_str()
-            .ok_or_else(|| Error::Llm("provider URL has no host".into()))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let port = base
-            .port_or_known_default()
-            .ok_or_else(|| Error::Llm("provider URL has no port".into()))?;
-        let mut builder = Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout.min(Duration::from_secs(10)))
-            .redirect(Policy::none())
-            .no_proxy();
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if access == NetworkAccess::PublicOnly && !is_public_ip(ip) {
-                return Err(Error::Llm(
-                    "provider URL resolves to a non-public address".into(),
-                ));
-            }
-        } else {
-            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| Error::Llm("provider DNS lookup failed".into()))?
-                .collect();
-            if addresses.is_empty()
-                || (access == NetworkAccess::PublicOnly
-                    && addresses.iter().any(|address| !is_public_ip(address.ip())))
-            {
-                return Err(Error::Llm(
-                    "provider URL resolves to a non-public address".into(),
-                ));
-            }
-            // Pin validated addresses so DNS changes cannot redirect this client to a private host.
-            builder = builder.resolve_to_addrs(host, &addresses);
-        }
-        let url = base
-            .join(path)
-            .map_err(|_| Error::Llm("invalid provider endpoint".into()))?;
-        let client = builder
-            .build()
-            .map_err(|_| Error::Llm("provider HTTP setup failed".into()))?;
-        Ok(Self { client, url })
-    }
-
-    async fn post(&self, body: &Value, api_key: Option<&SecretString>) -> Result<Value> {
-        let mut request = self.client.post(self.url.clone()).json(body);
-        if let Some(api_key) = api_key {
-            request = request.bearer_auth(api_key.expose_secret());
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| Error::Llm("provider request failed".into()))?;
-        if !response.status().is_success() {
-            // Provider error bodies can echo prompts or secrets, so omit them entirely.
-            return Err(Error::Llm(format!(
-                "provider returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::Llm("provider response read failed".into()))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(Error::Llm("provider response exceeds size limit".into()));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes)
-            .map_err(|_| Error::Llm("provider returned invalid JSON envelope".into()))
-    }
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(address) => is_public_v4(address),
-        IpAddr::V6(address) => is_public_v6(address),
-    }
-}
-
-fn is_public_v4(address: Ipv4Addr) -> bool {
-    let [first, second, _, _] = address.octets();
-    !(address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_unspecified()
-        || address.is_multicast()
-        || address.is_broadcast()
-        || first == 0
-        || first >= 224
-        || (first == 100 && (64..=127).contains(&second))
-        || (first == 192 && second == 0)
-        || (first == 198 && (second == 18 || second == 19)))
-}
-
-fn is_public_v6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return is_public_v4(mapped);
-    }
-    !(address.is_loopback()
-        || address.is_unspecified()
-        || address.is_multicast()
-        || address.is_unique_local()
-        || address.is_unicast_link_local())
+fn llm_net_error(error: NetError) -> Error {
+    // `NetError` messages never include provider bodies, URLs or credentials.
+    Error::Llm(error.to_string())
 }
 
 /// LLM provider using Ollama's non-streaming chat API.
@@ -257,11 +133,12 @@ impl OllamaProvider {
         if config.model.trim().is_empty() {
             return Err(Error::Llm("provider model must not be empty".into()));
         }
-        let endpoint = Endpoint::new(
+        let endpoint = endpoint(
             &config.base_url,
             "api/chat",
             config.network_access,
             config.timeout,
+            config.proxy_url.as_ref(),
         )
         .await?;
         Ok(Self {
@@ -292,7 +169,11 @@ impl LlmProvider for OllamaProvider {
         if let Some(schema) = request.json_schema {
             body["format"] = schema;
         }
-        let response = self.endpoint.post(&body, None).await?;
+        let response = self
+            .endpoint
+            .post_json(&body, None)
+            .await
+            .map_err(llm_net_error)?;
         let content = response
             .pointer("/message/content")
             .and_then(Value::as_str)
@@ -340,11 +221,12 @@ impl OpenAiCompatibleProvider {
                 "provider model and API key must not be empty".into(),
             ));
         }
-        let endpoint = Endpoint::new(
+        let endpoint = endpoint(
             &config.base_url,
             "chat/completions",
             config.network_access,
             config.timeout,
+            config.proxy_url.as_ref(),
         )
         .await?;
         Ok(Self {
@@ -376,7 +258,11 @@ impl LlmProvider for OpenAiCompatibleProvider {
         if let Some(schema) = request.json_schema {
             body["response_format"] = json!({"type": "json_schema", "json_schema": {"name": "structured_response", "schema": schema, "strict": true}});
         }
-        let response = self.endpoint.post(&body, Some(&self.api_key)).await?;
+        let response = self
+            .endpoint
+            .post_json(&body, Some(&self.api_key))
+            .await
+            .map_err(llm_net_error)?;
         let content = response
             .pointer("/choices/0/message/content")
             .and_then(Value::as_str)
@@ -473,6 +359,7 @@ mod tests {
             model: "test".into(),
             timeout: Duration::from_secs(2),
             network_access: NetworkAccess::PublicOnly,
+            proxy_url: None,
         };
         assert!(OllamaProvider::new(config).await.is_err());
     }
@@ -489,6 +376,7 @@ mod tests {
                 model: "test".into(),
                 timeout: Duration::from_secs(2),
                 network_access: NetworkAccess::PublicOnly,
+                proxy_url: None,
             };
             assert!(OllamaProvider::new(config).await.is_err());
         }
@@ -501,6 +389,7 @@ mod tests {
             model: "test".into(),
             timeout: Duration::from_secs(2),
             network_access: NetworkAccess::AllowPrivate,
+            proxy_url: None,
         };
         assert!(OllamaProvider::new(config).await.is_ok());
     }
@@ -514,6 +403,7 @@ mod tests {
             model: "test-model".into(),
             timeout: Duration::from_secs(2),
             network_access: NetworkAccess::PublicOnly,
+            proxy_url: None,
         };
         assert!(!format!("{config:?}").contains(secret));
         let provider = OpenAiCompatibleProvider::new(config).await.unwrap();

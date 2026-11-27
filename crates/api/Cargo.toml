@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "agentic_ad_api"
+path = "src/lib.rs"
+
 [[bin]]
 name = "api"
 path = "src/main.rs"
@@ -12,6 +16,25 @@ path = "src/main.rs"
 [dependencies]
 agentic-ad-core.workspace = true
 agentic-ad-embeddings.workspace = true
+agentic-ad-llm.workspace = true
 agentic-ad-rag.workspace = true
 agentic-ad-agents.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+toml.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower = { workspace = true, features = ["util"] }
+agentic-ad-rag = { workspace = true, features = ["integration-test-support"] }

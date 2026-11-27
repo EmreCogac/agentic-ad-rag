@@ -7,7 +7,10 @@ repository.workspace = true
 
 [dependencies]
 agentic-ad-core.workspace = true
+agentic-ad-net.workspace = true
 async-trait.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
