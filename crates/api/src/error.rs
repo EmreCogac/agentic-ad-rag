@@ -133,6 +133,8 @@ impl From<CoreError> for ApiError {
             CoreError::Embedding(_) => Self::Upstream("embedding request failed"),
             CoreError::Storage(_) => Self::StorageUnavailable,
             CoreError::InvalidTenant(_) => Self::Internal,
+            // No endpoint produces this yet; the campaign endpoints will map it to 422.
+            CoreError::ContentRejected(_) => Self::Internal,
         }
     }
 }
