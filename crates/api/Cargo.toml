@@ -1,0 +1,16 @@
+[package]
+name = "agentic-ad-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "api"
+path = "src/main.rs"
+
+[dependencies]
+agentic-ad-core.workspace = true
+agentic-ad-embeddings.workspace = true
+agentic-ad-rag.workspace = true
+agentic-ad-agents.workspace = true
+tokio.workspace = true

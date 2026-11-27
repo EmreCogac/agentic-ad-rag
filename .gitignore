@@ -1,0 +1,6 @@
+/target
+/qdrant_data
+/node_modules
+web/node_modules
+.env
+*.log
