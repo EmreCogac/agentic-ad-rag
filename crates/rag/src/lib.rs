@@ -2,6 +2,8 @@
 
 mod chunker;
 mod identity;
+#[cfg(feature = "integration-test-support")]
+pub mod test_support;
 
 use agentic_ad_core::{Error, Result, TenantScope};
 use agentic_ad_embeddings::EmbeddingProvider;

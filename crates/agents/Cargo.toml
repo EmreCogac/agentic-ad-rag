@@ -7,3 +7,14 @@ repository.workspace = true
 
 [dependencies]
 agentic-ad-core.workspace = true
+agentic-ad-embeddings.workspace = true
+agentic-ad-rag.workspace = true
+agentic-ad-llm.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+agentic-ad-rag = { workspace = true, features = ["integration-test-support"] }

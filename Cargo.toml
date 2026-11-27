@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/embeddings", "crates/rag", "crates/agents", "crates/api"]
+members = ["crates/core", "crates/embeddings", "crates/rag", "crates/llm", "crates/agents", "crates/api"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,7 +14,11 @@ serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
+secrecy = "0.10"
 agentic-ad-core = { path = "crates/core" }
 agentic-ad-embeddings = { path = "crates/embeddings" }
 agentic-ad-rag = { path = "crates/rag" }
+agentic-ad-llm = { path = "crates/llm" }
 agentic-ad-agents = { path = "crates/agents" }

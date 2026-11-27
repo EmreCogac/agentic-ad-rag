@@ -9,6 +9,8 @@ pub enum Error {
     InvalidTenant(String),
     #[error("embedding error: {0}")]
     Embedding(String),
+    #[error("LLM error: {0}")]
+    Llm(String),
     #[error("storage error: {0}")]
     Storage(String),
 }
