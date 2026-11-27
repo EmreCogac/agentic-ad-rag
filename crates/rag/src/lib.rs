@@ -6,11 +6,13 @@ mod identity;
 use agentic_ad_core::{Error, Result, TenantScope};
 use agentic_ad_embeddings::EmbeddingProvider;
 use qdrant_client::qdrant::{
-    value, vectors_config, Condition, CreateCollectionBuilder, CreateFieldIndexCollectionBuilder,
-    DeletePointsBuilder, Distance, FieldType, Filter, PayloadSchemaType, PointStruct,
-    QueryPointsBuilder, ScoredPoint, UpsertPointsBuilder, VectorParamsBuilder,
+    value, vectors_config, Condition, CountPointsBuilder, CreateCollectionBuilder,
+    CreateFieldIndexCollectionBuilder, DeletePointsBuilder, Distance, FieldType, Filter,
+    PayloadSchemaType, PointStruct, QueryPointsBuilder, Range, ScoredPoint, UpsertPointsBuilder,
+    VectorParamsBuilder,
 };
 use qdrant_client::{Payload, Qdrant};
+use std::time::Instant;
 
 /// Limits and collection namespace for the RAG store.
 #[derive(Debug, Clone)]
@@ -25,7 +27,7 @@ pub struct RagConfig {
     pub chunk_overlap_chars: usize,
     /// Maximum UTF-8 bytes accepted for a document or search query.
     pub max_input_bytes: usize,
-    /// Maximum texts in one embedding request and points in one upsert.
+    /// Maximum texts in one embedding request.
     pub embedding_batch_size: usize,
 }
 
@@ -138,7 +140,7 @@ impl RagStore {
         Ok(Self { client, config })
     }
 
-    /// Ingest a document, replacing this tenant's old chunks across managed collections.
+    /// Ingest a document, overwriting its chunks and then deleting stale chunks.
     /// Returns the number of chunks stored.
     pub async fn ingest(
         &self,
@@ -148,6 +150,7 @@ impl RagStore {
         text: &str,
         embedder: &dyn EmbeddingProvider,
     ) -> Result<usize> {
+        let started = Instant::now();
         self.check_input(text)?;
         if doc_id.is_empty() {
             return Err(Error::Storage("document id must not be empty".into()));
@@ -164,14 +167,21 @@ impl RagStore {
         let points = self
             .embed_chunks(scope, doc_id, kind, &chunks, embedder)
             .await?;
-
-        self.delete_document(scope, doc_id).await?;
-        for batch in points.chunks(self.config.embedding_batch_size) {
+        if !points.is_empty() {
             self.client
-                .upsert_points(UpsertPointsBuilder::new(&collection, batch.to_vec()).wait(true))
+                .upsert_points(UpsertPointsBuilder::new(&collection, points).wait(true))
                 .await
                 .map_err(storage_error)?;
         }
+        self.delete_stale_chunks(scope, doc_id, &collection, chunks.len())
+            .await?;
+        tracing::info!(
+            tenant_id = scope.tenant().as_str(),
+            doc_id,
+            chunk_count = chunks.len(),
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "rag ingest completed"
+        );
         Ok(chunks.len())
     }
 
@@ -183,6 +193,7 @@ impl RagStore {
         top_k: usize,
         embedder: &dyn EmbeddingProvider,
     ) -> Result<Vec<Hit>> {
+        let started = Instant::now();
         self.check_input(query)?;
         if query.is_empty() || top_k == 0 {
             return Err(Error::Storage("query and top_k must be non-empty".into()));
@@ -196,6 +207,13 @@ impl RagStore {
             .await
             .map_err(storage_error)?
         {
+            tracing::info!(
+                tenant_id = scope.tenant().as_str(),
+                doc_ids = ?Vec::<&str>::new(),
+                chunk_count = 0,
+                duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "rag search completed"
+            );
             return Ok(Vec::new());
         }
         self.check_collection(&collection, dimensions).await?;
@@ -216,11 +234,25 @@ impl RagStore {
             )
             .await
             .map_err(storage_error)?;
-        response.result.into_iter().map(Hit::try_from).collect()
+        let hits: Vec<Hit> = response
+            .result
+            .into_iter()
+            .map(Hit::try_from)
+            .collect::<Result<_>>()?;
+        let doc_ids: Vec<&str> = hits.iter().map(|hit| hit.doc_id.as_str()).collect();
+        tracing::info!(
+            tenant_id = scope.tenant().as_str(),
+            doc_ids = ?doc_ids,
+            chunk_count = hits.len(),
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "rag search completed"
+        );
+        Ok(hits)
     }
 
     /// Delete a document for this tenant from collections in this store's namespace.
     pub async fn delete_document(&self, scope: &TenantScope, doc_id: &str) -> Result<()> {
+        let started = Instant::now();
         if doc_id.is_empty() {
             return Err(Error::Storage("document id must not be empty".into()));
         }
@@ -233,8 +265,22 @@ impl RagStore {
             Condition::matches("tenant_id", scope.tenant().as_str().to_owned()),
             Condition::matches("doc_id", doc_id.to_owned()),
         ]);
+        let mut chunk_count = 0u64;
         for collection in collections.collections {
             if self.is_managed_collection(&collection.name) {
+                let count = self
+                    .client
+                    .count(
+                        CountPointsBuilder::new(&collection.name)
+                            .filter(filter.clone())
+                            .exact(true),
+                    )
+                    .await
+                    .map_err(storage_error)?
+                    .result
+                    .ok_or_else(|| Error::Storage("Qdrant returned no point count".into()))?
+                    .count;
+                chunk_count = chunk_count.saturating_add(count);
                 self.client
                     .delete_points(
                         DeletePointsBuilder::new(&collection.name)
@@ -245,6 +291,42 @@ impl RagStore {
                     .map_err(storage_error)?;
             }
         }
+        tracing::info!(
+            tenant_id = scope.tenant().as_str(),
+            doc_id,
+            chunk_count,
+            duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "rag document deleted"
+        );
+        Ok(())
+    }
+
+    async fn delete_stale_chunks(
+        &self,
+        scope: &TenantScope,
+        doc_id: &str,
+        collection: &str,
+        new_count: usize,
+    ) -> Result<()> {
+        let filter = Filter::must([
+            Condition::matches("tenant_id", scope.tenant().as_str().to_owned()),
+            Condition::matches("doc_id", doc_id.to_owned()),
+            Condition::range(
+                "chunk_index",
+                Range {
+                    gte: Some(new_count as f64),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(collection)
+                    .points(filter)
+                    .wait(true),
+            )
+            .await
+            .map_err(storage_error)?;
         Ok(())
     }
 

@@ -1,8 +1,38 @@
-use agentic_ad_core::{TenantId, TenantScope};
-use agentic_ad_embeddings::FakeEmbedder;
+use agentic_ad_core::{Error, TenantId, TenantScope};
+use agentic_ad_embeddings::{EmbeddingProvider, FakeEmbedder};
 use agentic_ad_rag::{KnowledgeKind, RagConfig, RagStore};
 use qdrant_client::Qdrant;
 use std::hash::{BuildHasher, Hasher};
+
+struct FailingEmbedder;
+
+impl EmbeddingProvider for FailingEmbedder {
+    fn id(&self) -> &str {
+        "fake:test"
+    }
+
+    fn dimensions(&self) -> usize {
+        8
+    }
+
+    fn embed<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _texts: &'life1 [String],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = agentic_ad_core::Result<Vec<Vec<f32>>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(Error::Embedding("intentional test failure".into())) })
+    }
+}
 
 fn random_prefix() -> String {
     let random = std::collections::hash_map::RandomState::new();
@@ -135,6 +165,112 @@ async fn exercise(
     let b_hits = store.search(&tenant_b, "kampanya", 10, &embedder).await?;
     check(b_hits.len() == 1 && b_hits[0].text == "yeni kampanya")?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn embedding_failure_keeps_previous_document() -> Result<(), Box<dyn std::error::Error>> {
+    with_random_store(|store| async move {
+        let tenant = TenantScope::new(TenantId::new("tenant_a")?);
+        let embedder = FakeEmbedder::new(8);
+        store
+            .ingest(
+                &tenant,
+                "doc",
+                KnowledgeKind::Product,
+                "old version",
+                &embedder,
+            )
+            .await?;
+        check(
+            store
+                .ingest(
+                    &tenant,
+                    "doc",
+                    KnowledgeKind::Product,
+                    "replacement fails",
+                    &FailingEmbedder,
+                )
+                .await
+                .is_err(),
+        )?;
+        let hits = store.search(&tenant, "old version", 10, &embedder).await?;
+        check(hits.len() == 1 && hits[0].text == "old version")
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore]
+async fn shorter_reingest_removes_stale_chunks() -> Result<(), Box<dyn std::error::Error>> {
+    with_random_store(|store| async move {
+        let tenant_a = TenantScope::new(TenantId::new("tenant_a")?);
+        let tenant_b = TenantScope::new(TenantId::new("tenant_b")?);
+        let embedder = FakeEmbedder::new(8);
+        let long_text = "x".repeat(1700);
+        check(
+            store
+                .ingest(
+                    &tenant_a,
+                    "doc",
+                    KnowledgeKind::Other,
+                    &long_text,
+                    &embedder,
+                )
+                .await?
+                == 3,
+        )?;
+        store
+            .ingest(
+                &tenant_b,
+                "doc",
+                KnowledgeKind::Other,
+                &long_text,
+                &embedder,
+            )
+            .await?;
+        store
+            .ingest(&tenant_a, "doc", KnowledgeKind::Other, "short", &embedder)
+            .await?;
+        let short_hits = store.search(&tenant_a, "short", 10, &embedder).await?;
+        check(
+            short_hits.len() == 1
+                && short_hits[0].doc_id == "doc"
+                && short_hits[0].chunk_index == 0
+                && short_hits[0].text == "short",
+        )?;
+        check(store.search(&tenant_b, "x", 10, &embedder).await?.len() == 3)
+    })
+    .await
+}
+
+async fn with_random_store<F, Fut>(run: F) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnOnce(RagStore) -> Fut,
+    Fut: std::future::Future<Output = Result<(), Box<dyn std::error::Error>>>,
+{
+    let base_config = RagConfig::default();
+    let client = Qdrant::from_url(&base_config.qdrant_url).build()?;
+    let existing: Vec<String> = client
+        .list_collections()
+        .await?
+        .collections
+        .into_iter()
+        .map(|collection| collection.name)
+        .collect();
+    let prefix = fresh_prefix(&existing);
+    let store = RagStore::new(RagConfig {
+        collection_prefix: prefix.clone(),
+        ..base_config
+    })?;
+    let result = run(store).await;
+    let collections = client.list_collections().await?;
+    for collection in collections.collections {
+        if collection.name.starts_with(&prefix) {
+            client.delete_collection(collection.name).await?;
+        }
+    }
+    result
 }
 
 fn check(condition: bool) -> Result<(), Box<dyn std::error::Error>> {

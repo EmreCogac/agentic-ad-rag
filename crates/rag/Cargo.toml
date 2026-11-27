@@ -3,11 +3,13 @@ name = "agentic-ad-rag"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 agentic-ad-core.workspace = true
 agentic-ad-embeddings.workspace = true
 qdrant-client = "1.20"
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

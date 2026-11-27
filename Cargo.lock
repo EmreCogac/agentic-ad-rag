@@ -51,6 +51,7 @@ dependencies = [
  "agentic-ad-embeddings",
  "qdrant-client",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
